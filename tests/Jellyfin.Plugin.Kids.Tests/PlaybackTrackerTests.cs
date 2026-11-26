@@ -35,6 +35,8 @@ public sealed class PlaybackTrackerTests : IAsyncDisposable
     private readonly WatchLog _watch;
     private readonly FakeSessionManager _sessions = FakeSessionManager.Create();
     private readonly ListLogger<PlaybackTracker> _logger = new();
+    private readonly EnforcementState _enforcement;
+    private readonly PlaybackEnforcer _enforcer;
     private readonly PlaybackTracker _tracker;
     private readonly Guid _kid = Guid.NewGuid();
     private readonly Episode _episode = new() { Id = Guid.NewGuid(), Name = "Taxi", SeriesId = Guid.NewGuid(), SeriesName = "Bluey", ParentIndexNumber = 2, IndexNumber = 5 };
@@ -48,9 +50,9 @@ public sealed class PlaybackTrackerTests : IAsyncDisposable
         _usage = new UsageService(_usageStore, _profiles, _settings, _time, NullLogger<UsageService>.Instance);
         _watch = new WatchLog(_statsStore, _roster, _settings, NullLogger<WatchLog>.Instance);
         var control = new FakePlaybackControl();
-        var enforcement = new EnforcementState(_roster, _settings, control);
-        var enforcer = new PlaybackEnforcer(enforcement, control, new DeliveryRegistry(), _settings, _time, NullLogger<PlaybackEnforcer>.Instance);
-        _tracker = new PlaybackTracker(_sessions.Manager, _roster, _profiles, _db, _usage, _watch, enforcement, enforcer, _time, _logger);
+        _enforcement = new EnforcementState(_roster, _settings, control);
+        _enforcer = new PlaybackEnforcer(_enforcement, control, new DeliveryRegistry(), _settings, _time, NullLogger<PlaybackEnforcer>.Instance) { MessageGrace = TimeSpan.Zero };
+        _tracker = new PlaybackTracker(_sessions.Manager, _roster, _profiles, _db, _usage, _watch, _enforcement, _enforcer, _time, _logger);
         _users.Users.Add(_kid);
     }
 
@@ -141,6 +143,42 @@ public sealed class PlaybackTrackerTests : IAsyncDisposable
         Assert.Equal(0, _watch.OpenCount);
         Assert.Equal(60_000, await _usageStore.GetUsedMsAsync(_kid, "2026-11-19"));
         Assert.Equal(30, Assert.Single(await _statsStore.ReadSegmentsAsync(_kid, "2026-11-19", "2026-11-19", TestContext.Current.CancellationToken)).Seconds);
+    }
+
+    [Fact]
+    public async Task EnforcementEndsAPlayback_TheWatchLogSegmentEndsWithTheScreenTime_AndALateReportDoesNotReopenIt()
+    {
+        await StartAsync();
+        var session = Session();
+        _sessions.SendStart(new PlaybackProgressEventArgs { Session = session, Item = _episode, PlaySessionId = "play-1" });
+        _time.Advance(TimeSpan.FromSeconds(30));
+        _sessions.SendProgress(new PlaybackProgressEventArgs { Session = session, Item = _episode, PlaySessionId = "play-1" });
+
+        // Time's up: enforcement ends the playback one second after the last report
+        _settings.EnforcementEnabled = true;
+        _enforcement.SetKid(_kid, new KidBudget(new DateOnly(2026, 11, 19), 0, 0, 0), null, null);
+        _time.Advance(TimeSpan.FromSeconds(1));
+        await _enforcer.OnPlayback(KidSession.From(session), automated: false);
+        Assert.Equal(0, _watch.OpenCount);
+
+        // The client's report that crossed the stop, the server's Stop without a play session, then a minute of
+        // automatic progress from the session the server shows playing again
+        _sessions.SendProgress(new PlaybackProgressEventArgs { Session = session, Item = _episode, PlaySessionId = "play-1" });
+        _sessions.SendStopped(new PlaybackStopEventArgs { Session = session, Item = _episode });
+        for (var i = 0; i < 60; i++)
+        {
+            _time.Advance(TimeSpan.FromSeconds(1));
+            _sessions.SendProgress(new PlaybackProgressEventArgs { Session = session, Item = _episode, PlaySessionId = "play-1", IsAutomated = true });
+        }
+
+        Assert.Equal(0, _watch.OpenCount);
+        await _tracker.StopAsync(TestContext.Current.CancellationToken);
+
+        Assert.Equal(31_000, await _usageStore.GetUsedMsAsync(_kid, "2026-11-19"));
+        var segment = Assert.Single(await _statsStore.ReadSegmentsAsync(_kid, "2026-11-19", "2026-11-19", TestContext.Current.CancellationToken));
+        Assert.Equal(31, segment.Seconds);
+        Assert.Equal(_time.Now.AddSeconds(-60), segment.EndedAt);
+        Assert.Equal("Salón TV", segment.Device);
     }
 
     private sealed class UnknownKindItem : Video

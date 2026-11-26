@@ -168,6 +168,39 @@ public sealed class WatchLog : IDisposable
     }
 
     /// <summary>
+    /// Ends every segment of a session whose playback the plugin ended, at the same moment its screen time stops: the
+    /// last counted time of each playback goes to its open segment first. No I/O.
+    /// </summary>
+    /// <param name="sessionId">The Jellyfin session.</param>
+    /// <param name="counted">The last counted intervals of its playbacks, from <see cref="PlaybackClock.End"/>.</param>
+    public void Ended(string sessionId, IEnumerable<(string PlaySessionId, Guid UserId, DateTimeOffset From, DateTimeOffset To)> counted)
+    {
+        ArgumentNullException.ThrowIfNull(counted);
+        foreach (var (playSessionId, userId, from, to) in counted)
+        {
+            Segment? segment;
+            lock (_lock)
+            {
+                _open.TryGetValue((sessionId, playSessionId), out segment);
+            }
+
+            // Nothing open: the watch log was off, so there is nothing to add to
+            if (segment is not null)
+            {
+                Played(sessionId, playSessionId, userId, segment.Item, segment.Device, segment.Client, from, to);
+            }
+        }
+
+        lock (_lock)
+        {
+            foreach (var (key, segment) in _open.Where(o => o.Key.SessionId == sessionId).ToList())
+            {
+                Close(key, segment);
+            }
+        }
+    }
+
+    /// <summary>
     /// Ends the segments of playbacks with nothing counted for <see cref="PlaybackClock.IdleTimeout"/>.
     /// </summary>
     /// <param name="now">The current time.</param>
@@ -363,6 +396,10 @@ public sealed class WatchLog : IDisposable
 
     private sealed class Segment(string id, string playbackId, Guid userId, string day, DateTimeOffset startedAt, WatchItem item, string? device, string? client)
     {
+        public string? Device { get; } = device;
+
+        public string? Client { get; } = client;
+
         public string PlaybackId { get; } = playbackId;
 
         public string Day { get; } = day;
@@ -380,6 +417,6 @@ public sealed class WatchLog : IDisposable
         public int WrittenVersion { get; set; }
 
         public WatchSegment ToRow()
-            => new(id, PlaybackId, userId, Day, StartedAt, EndedAt, (int)((Milliseconds + 500) / 1000), Item, device, client);
+            => new(id, PlaybackId, userId, Day, StartedAt, EndedAt, (int)((Milliseconds + 500) / 1000), Item, Device, Client);
     }
 }
