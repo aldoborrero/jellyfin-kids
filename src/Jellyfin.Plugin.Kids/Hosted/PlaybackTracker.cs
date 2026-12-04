@@ -92,6 +92,7 @@ public sealed class PlaybackTracker : IHostedService, IDisposable
         _sessions.PlaybackProgress += OnPlaybackProgress;
         _sessions.PlaybackStopped += OnPlaybackStopped;
         _enforcement.BreakChanged += OnBreakChanged;
+        _enforcer.PlaybackEnding += OnPlaybackEnding;
         _timer = _time.CreateTimer(_ => _ = TickAsync(), null, FlushInterval, FlushInterval);
     }
 
@@ -102,6 +103,7 @@ public sealed class PlaybackTracker : IHostedService, IDisposable
         _sessions.PlaybackProgress -= OnPlaybackProgress;
         _sessions.PlaybackStopped -= OnPlaybackStopped;
         _enforcement.BreakChanged -= OnBreakChanged;
+        _enforcer.PlaybackEnding -= OnPlaybackEnding;
         _timer?.Dispose();
         _timer = null;
         await FlushSafeAsync().ConfigureAwait(false);
@@ -120,6 +122,30 @@ public sealed class PlaybackTracker : IHostedService, IDisposable
         {
             // Stored soon after a stop, without blocking the session manager (FR-007)
             _ = Task.Run(FlushSafeAsync);
+        }
+    }
+
+    private void OnPlaybackEnding(object? sender, GenericEventArgs<string> e)
+    {
+        // The plugin ends this playback: it counts up to now, and not the late report or synthesized progress after it.
+        // Its watch log segments end at the same moment
+        lock (_lock)
+        {
+            var counted = _clock.End(e.Argument, _time.GetUtcNow());
+            foreach (var (_, userId, from, to) in counted)
+            {
+                _usage.AddPlayed(userId, from, to);
+                _enforcement.OnPlayed(userId, from, to);
+            }
+
+            try
+            {
+                _watch.Ended(e.Argument, counted);
+            }
+            catch (Exception ex)
+            {
+                NoteWatchFailure(ex);
+            }
         }
     }
 
@@ -199,15 +225,20 @@ public sealed class PlaybackTracker : IHostedService, IDisposable
         }
         catch (Exception ex)
         {
-            if (!_watchFailureLogged)
-            {
-                _watchFailureLogged = true;
-                _logger.LogWarning(ex, "Could not add a playback event to the kids watch log; screen time is still counted");
-            }
-            else
-            {
-                _logger.LogDebug(ex, "Could not add a playback event to the kids watch log");
-            }
+            NoteWatchFailure(ex);
+        }
+    }
+
+    private void NoteWatchFailure(Exception ex)
+    {
+        if (!_watchFailureLogged)
+        {
+            _watchFailureLogged = true;
+            _logger.LogWarning(ex, "Could not add a playback event to the kids watch log; screen time is still counted");
+        }
+        else
+        {
+            _logger.LogDebug(ex, "Could not add a playback event to the kids watch log");
         }
     }
 

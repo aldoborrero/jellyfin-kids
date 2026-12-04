@@ -52,7 +52,9 @@ up to that day's screen time from server events. A segment ends when:
 2. the item changes within the play session (next episode, another channel): a new play;
 3. a new household day starts (split at the day start, same play);
 4. nothing was counted for 2 minutes (a long pause), same play;
-5. the playback goes idle for 6 minutes without events (the clock's sweep).
+5. the playback goes idle for 6 minutes without events (the clock's sweep);
+6. enforcement ends the playback: at the same moment its screen time stops, and a client report that crossed the stop
+   does not reopen it (spec 003, R2).
 
 A seek or a short pause keeps the segment. Two clients playing at once make two segments, each with its own device and
 app. Live TV keeps the channel id and name. A client that reports the programme instead of the channel gives

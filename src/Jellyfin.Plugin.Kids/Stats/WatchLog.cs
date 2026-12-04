@@ -112,41 +112,10 @@ public sealed class WatchLog : IDisposable
             return;
         }
 
-        var key = (sessionId, playSessionId ?? string.Empty);
         var clock = Clock();
         lock (_lock)
         {
-            var cursor = from;
-            foreach (var (day, length) in clock.Split(from, to))
-            {
-                var partFrom = cursor;
-                var partTo = cursor + length;
-                cursor = partTo;
-                var dayKey = DayClock.Format(day);
-                string? playbackId = null;
-                if (_open.TryGetValue(key, out var segment)
-                    && (segment.Item != item || segment.Day != dayKey || partFrom - segment.EndedAt >= SegmentGap))
-                {
-                    // The same item goes on in the same playback: a new day or a long pause, not a new play
-                    playbackId = segment.Item == item ? segment.PlaybackId : null;
-                    Close(key, segment);
-                    segment = null;
-                }
-
-                if (segment is null)
-                {
-                    segment = new Segment(NewId(), playbackId ?? NewId(), userId, dayKey, partFrom, item, device, client);
-                    _open[key] = segment;
-                }
-
-                segment.Milliseconds += (long)length.TotalMilliseconds;
-                if (partTo > segment.EndedAt)
-                {
-                    segment.EndedAt = partTo;
-                }
-
-                segment.Version++;
-            }
+            AddLocked(clock, (sessionId, playSessionId ?? string.Empty), userId, item, device, client, from, to);
         }
     }
 
@@ -161,6 +130,38 @@ public sealed class WatchLog : IDisposable
         lock (_lock)
         {
             if (_open.TryGetValue(key, out var segment))
+            {
+                Close(key, segment);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Ends every segment of a session whose playback the plugin ended, at the same moment its screen time stops: the
+    /// last counted time of each playback goes to its open segment first. No I/O.
+    /// </summary>
+    /// <param name="sessionId">The Jellyfin session.</param>
+    /// <param name="counted">The last counted intervals of its playbacks, from <see cref="PlaybackClock.End"/>.</param>
+    public void Ended(string sessionId, IEnumerable<(string PlaySessionId, Guid UserId, DateTimeOffset From, DateTimeOffset To)> counted)
+    {
+        ArgumentNullException.ThrowIfNull(counted);
+        var clock = Clock();
+        var enabled = Enabled;
+
+        // One lock, so a delete of the whole watch log cannot come between the read and the add
+        lock (_lock)
+        {
+            foreach (var (playSessionId, userId, from, to) in counted)
+            {
+                // Nothing open: the watch log was off, so there is nothing to add to
+                var key = (sessionId, playSessionId);
+                if (enabled && to > from && _open.TryGetValue(key, out var open))
+                {
+                    AddLocked(clock, key, userId, open.Item, open.Device, open.Client, from, to);
+                }
+            }
+
+            foreach (var (key, segment) in _open.Where(o => o.Key.SessionId == sessionId).ToList())
             {
                 Close(key, segment);
             }
@@ -347,6 +348,42 @@ public sealed class WatchLog : IDisposable
         }
     }
 
+    // Adds counted time to a playback's segment; the caller holds _lock and checked Enabled
+    private void AddLocked(DayClock clock, (string SessionId, string PlaySessionId) key, Guid userId, WatchItem item, string? device, string? client, DateTimeOffset from, DateTimeOffset to)
+    {
+        var cursor = from;
+        foreach (var (day, length) in clock.Split(from, to))
+        {
+            var partFrom = cursor;
+            var partTo = cursor + length;
+            cursor = partTo;
+            var dayKey = DayClock.Format(day);
+            string? playbackId = null;
+            if (_open.TryGetValue(key, out var segment)
+                && (segment.Item != item || segment.Day != dayKey || partFrom - segment.EndedAt >= SegmentGap))
+            {
+                // The same item goes on in the same playback: a new day or a long pause, not a new play
+                playbackId = segment.Item == item ? segment.PlaybackId : null;
+                Close(key, segment);
+                segment = null;
+            }
+
+            if (segment is null)
+            {
+                segment = new Segment(NewId(), playbackId ?? NewId(), userId, dayKey, partFrom, item, device, client);
+                _open[key] = segment;
+            }
+
+            segment.Milliseconds += (long)length.TotalMilliseconds;
+            if (partTo > segment.EndedAt)
+            {
+                segment.EndedAt = partTo;
+            }
+
+            segment.Version++;
+        }
+    }
+
     private void Close((string SessionId, string PlaySessionId) key, Segment segment)
     {
         _open.Remove(key);
@@ -363,6 +400,10 @@ public sealed class WatchLog : IDisposable
 
     private sealed class Segment(string id, string playbackId, Guid userId, string day, DateTimeOffset startedAt, WatchItem item, string? device, string? client)
     {
+        public string? Device { get; } = device;
+
+        public string? Client { get; } = client;
+
         public string PlaybackId { get; } = playbackId;
 
         public string Day { get; } = day;
@@ -380,6 +421,6 @@ public sealed class WatchLog : IDisposable
         public int WrittenVersion { get; set; }
 
         public WatchSegment ToRow()
-            => new(id, PlaybackId, userId, Day, StartedAt, EndedAt, (int)((Milliseconds + 500) / 1000), Item, device, client);
+            => new(id, PlaybackId, userId, Day, StartedAt, EndedAt, (int)((Milliseconds + 500) / 1000), Item, Device, Client);
     }
 }

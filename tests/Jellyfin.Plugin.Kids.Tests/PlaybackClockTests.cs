@@ -170,4 +170,153 @@ public class PlaybackClockTests
 
         Assert.Equal([(_alice, _t0, _t0.AddSeconds(10))], _counted);
     }
+
+    private void End(double atSeconds, string session = "s1")
+        => _counted.AddRange(_clock.End(session, _t0.AddSeconds(atSeconds)).Select(c => (c.UserId, c.From, c.To)));
+
+    [Fact]
+    public void EndedSession_CountsUpToTheEnd_ThenNothingFromAReportThatCrossedTheStop()
+    {
+        // What the server sends when enforcement stops a playback and the client's report crosses the stop: the
+        // plugin's end, Jellyfin's Stop without a PlaySessionId, the late real report, then a minute of the automatic
+        // progress it restarts
+        Send(PlaybackEventKind.Start, 0);
+        Send(PlaybackEventKind.Progress, 5);
+        Send(PlaybackEventKind.Progress, 10);
+        End(12);
+        Send(PlaybackEventKind.Stop, 12, play: null);
+        Send(PlaybackEventKind.Progress, 13);
+        for (var t = 14; t <= 80; t++)
+        {
+            Send(PlaybackEventKind.Progress, t, automated: true);
+        }
+
+        Assert.Equal(TimeSpan.FromSeconds(12), Total());
+        Assert.Equal(0, _clock.Count);
+    }
+
+    [Fact]
+    public void EndedSession_EndsEachOfItsPlaybacks_AndNoOtherSession()
+    {
+        Send(PlaybackEventKind.Start, 0, play: "p1");
+        Send(PlaybackEventKind.Start, 0, play: "p2");
+        Send(PlaybackEventKind.Start, 0, session: "s2");
+        End(10);
+        Send(PlaybackEventKind.Progress, 20, play: "p1");
+        Send(PlaybackEventKind.Progress, 20, play: "p2");
+        Send(PlaybackEventKind.Progress, 20, session: "s2");
+
+        Assert.Equal(TimeSpan.FromSeconds(40), Total());
+    }
+
+    [Fact]
+    public void EndedSession_CountsAgainFromANewStart()
+    {
+        Send(PlaybackEventKind.Start, 0);
+        End(10);
+        Send(PlaybackEventKind.Progress, 15);
+        Send(PlaybackEventKind.Start, 100, play: "p2");
+        Send(PlaybackEventKind.Progress, 110, play: "p2");
+
+        Assert.Equal(TimeSpan.FromSeconds(20), Total());
+    }
+
+    [Fact]
+    public void EndedSession_IsForgottenOnceTheServerIsQuietForTheIdleTimeout()
+    {
+        Send(PlaybackEventKind.Start, 0);
+        End(10);
+
+        // Still sending (the automatic progress of a session the server shows playing): still ignored
+        for (var t = 11; t <= 400; t += 10)
+        {
+            Send(PlaybackEventKind.Progress, t, automated: true);
+        }
+
+        _clock.Sweep(_t0.AddSeconds(400));
+        Send(PlaybackEventKind.Progress, 401, automated: true);
+        Assert.Equal(TimeSpan.FromSeconds(10), Total());
+
+        // Quiet for six minutes: forgotten, and a later report starts counting like any unknown playback
+        _clock.Sweep(_t0.AddSeconds(401).Add(PlaybackClock.IdleTimeout));
+        Send(PlaybackEventKind.Progress, 900);
+        Send(PlaybackEventKind.Progress, 910);
+        Assert.Equal(TimeSpan.FromSeconds(20), Total());
+    }
+
+    [Fact]
+    public void EndedSession_AClientThatReallyPlaysOnPastTheWindow_CountsAgain()
+    {
+        // A client that ignores the stop and keeps reporting the same playback, once the kid may play again
+        Send(PlaybackEventKind.Start, 0);
+        Send(PlaybackEventKind.Progress, 10);
+        End(12);
+        Send(PlaybackEventKind.Progress, 13);
+        Send(PlaybackEventKind.Progress, 14, automated: true);
+        Send(PlaybackEventKind.Progress, 21.9);
+        Assert.Equal(TimeSpan.FromSeconds(12), Total());
+
+        // The window runs from the end and is not renewed by the reports in it: this one counts like an unknown
+        // playback, from the next report on
+        Send(PlaybackEventKind.Progress, 22);
+        for (var t = 32; t <= 422; t += 10)
+        {
+            Send(PlaybackEventKind.Progress, t);
+        }
+
+        Assert.Equal(TimeSpan.FromSeconds(12 + 400), Total());
+    }
+
+    [Fact]
+    public void EndedSession_ANewPlaySessionWithoutAStart_Counts()
+    {
+        Send(PlaybackEventKind.Start, 0, play: "p1");
+        End(10);
+        Send(PlaybackEventKind.Progress, 12, play: "p2");
+        Send(PlaybackEventKind.Progress, 22, play: "p2");
+        Send(PlaybackEventKind.Progress, 32, play: "p2");
+
+        Assert.Equal(TimeSpan.FromSeconds(30), Total());
+    }
+
+    [Fact]
+    public void EndedSession_AutomaticProgressAndStops_NeverCount_EvenPastTheWindow()
+    {
+        Send(PlaybackEventKind.Start, 0);
+        End(10);
+        for (var t = 11; t <= 100; t++)
+        {
+            Send(PlaybackEventKind.Progress, t, automated: true);
+        }
+
+        Send(PlaybackEventKind.Stop, 101);
+        Send(PlaybackEventKind.Progress, 102, automated: true);
+
+        Assert.Equal(TimeSpan.FromSeconds(10), Total());
+        Assert.Equal(0, _clock.Count);
+    }
+
+    [Fact]
+    public void EndedSession_WithoutPlaybacks_IsMarked_AndAnyLateReportInTheWindowIsDropped()
+    {
+        Assert.Empty(_clock.End("s1", _t0.AddSeconds(10)));
+        Send(PlaybackEventKind.Progress, 11, play: "unknown");
+        Send(PlaybackEventKind.Progress, 15, automated: true, play: "unknown");
+        Assert.Equal(0, _clock.Count);
+
+        Send(PlaybackEventKind.Progress, 20, play: "unknown");
+        Send(PlaybackEventKind.Progress, 30, play: "unknown");
+        Assert.Equal(TimeSpan.FromSeconds(10), Total());
+    }
+
+    [Fact]
+    public void EndedWhilePaused_CountsNothingForThePause()
+    {
+        Send(PlaybackEventKind.Start, 0);
+        Send(PlaybackEventKind.Progress, 10, paused: true);
+        End(40);
+
+        Assert.Equal(TimeSpan.FromSeconds(10), Total());
+        Assert.Equal(0, _clock.Count);
+    }
 }
