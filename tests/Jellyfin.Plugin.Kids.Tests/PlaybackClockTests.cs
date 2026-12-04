@@ -243,4 +243,80 @@ public class PlaybackClockTests
         Send(PlaybackEventKind.Progress, 910);
         Assert.Equal(TimeSpan.FromSeconds(20), Total());
     }
+
+    [Fact]
+    public void EndedSession_AClientThatReallyPlaysOnPastTheWindow_CountsAgain()
+    {
+        // A client that ignores the stop and keeps reporting the same playback, once the kid may play again
+        Send(PlaybackEventKind.Start, 0);
+        Send(PlaybackEventKind.Progress, 10);
+        End(12);
+        Send(PlaybackEventKind.Progress, 13);
+        Send(PlaybackEventKind.Progress, 14, automated: true);
+        Send(PlaybackEventKind.Progress, 21.9);
+        Assert.Equal(TimeSpan.FromSeconds(12), Total());
+
+        // The window runs from the end and is not renewed by the reports in it: this one counts like an unknown
+        // playback, from the next report on
+        Send(PlaybackEventKind.Progress, 22);
+        for (var t = 32; t <= 422; t += 10)
+        {
+            Send(PlaybackEventKind.Progress, t);
+        }
+
+        Assert.Equal(TimeSpan.FromSeconds(12 + 400), Total());
+    }
+
+    [Fact]
+    public void EndedSession_ANewPlaySessionWithoutAStart_Counts()
+    {
+        Send(PlaybackEventKind.Start, 0, play: "p1");
+        End(10);
+        Send(PlaybackEventKind.Progress, 12, play: "p2");
+        Send(PlaybackEventKind.Progress, 22, play: "p2");
+        Send(PlaybackEventKind.Progress, 32, play: "p2");
+
+        Assert.Equal(TimeSpan.FromSeconds(30), Total());
+    }
+
+    [Fact]
+    public void EndedSession_AutomaticProgressAndStops_NeverCount_EvenPastTheWindow()
+    {
+        Send(PlaybackEventKind.Start, 0);
+        End(10);
+        for (var t = 11; t <= 100; t++)
+        {
+            Send(PlaybackEventKind.Progress, t, automated: true);
+        }
+
+        Send(PlaybackEventKind.Stop, 101);
+        Send(PlaybackEventKind.Progress, 102, automated: true);
+
+        Assert.Equal(TimeSpan.FromSeconds(10), Total());
+        Assert.Equal(0, _clock.Count);
+    }
+
+    [Fact]
+    public void EndedSession_WithoutPlaybacks_IsMarked_AndAnyLateReportInTheWindowIsDropped()
+    {
+        Assert.Empty(_clock.End("s1", _t0.AddSeconds(10)));
+        Send(PlaybackEventKind.Progress, 11, play: "unknown");
+        Send(PlaybackEventKind.Progress, 15, automated: true, play: "unknown");
+        Assert.Equal(0, _clock.Count);
+
+        Send(PlaybackEventKind.Progress, 20, play: "unknown");
+        Send(PlaybackEventKind.Progress, 30, play: "unknown");
+        Assert.Equal(TimeSpan.FromSeconds(10), Total());
+    }
+
+    [Fact]
+    public void EndedWhilePaused_CountsNothingForThePause()
+    {
+        Send(PlaybackEventKind.Start, 0);
+        Send(PlaybackEventKind.Progress, 10, paused: true);
+        End(40);
+
+        Assert.Equal(TimeSpan.FromSeconds(10), Total());
+        Assert.Equal(0, _clock.Count);
+    }
 }

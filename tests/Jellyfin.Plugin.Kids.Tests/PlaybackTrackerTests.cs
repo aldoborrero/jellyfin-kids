@@ -1,4 +1,5 @@
 using System;
+using System.Linq;
 using System.Threading.Tasks;
 using Jellyfin.Plugin.Kids.Allowance;
 using Jellyfin.Plugin.Kids.Enforcement;
@@ -8,6 +9,7 @@ using Jellyfin.Plugin.Kids.Stats;
 using Jellyfin.Plugin.Kids.Storage;
 using Jellyfin.Plugin.Kids.Tests.Fakes;
 using MediaBrowser.Controller.Entities;
+using MediaBrowser.Controller.Entities.Movies;
 using MediaBrowser.Controller.Entities.TV;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.Session;
@@ -179,6 +181,92 @@ public sealed class PlaybackTrackerTests : IAsyncDisposable
         Assert.Equal(31, segment.Seconds);
         Assert.Equal(_time.Now.AddSeconds(-60), segment.EndedAt);
         Assert.Equal("Salón TV", segment.Device);
+    }
+
+    // 30 s of the episode, then time's up: enforcement ends the playback one second after the last report, and the
+    // client's report that crossed the stop arrives with the server's Stop without a play session
+    private async Task<SessionInfo> PlayThenCutAsync()
+    {
+        await StartAsync();
+        var session = Session();
+        _sessions.SendStart(new PlaybackProgressEventArgs { Session = session, Item = _episode, PlaySessionId = "play-1" });
+        _time.Advance(TimeSpan.FromSeconds(30));
+        _sessions.SendProgress(new PlaybackProgressEventArgs { Session = session, Item = _episode, PlaySessionId = "play-1" });
+
+        _settings.EnforcementEnabled = true;
+        _enforcement.SetKid(_kid, new KidBudget(new DateOnly(2026, 11, 19), 0, 0, 0), null, null);
+        _time.Advance(TimeSpan.FromSeconds(1));
+        await _enforcer.OnPlayback(KidSession.From(session), automated: false);
+        _sessions.SendProgress(new PlaybackProgressEventArgs { Session = session, Item = _episode, PlaySessionId = "play-1" });
+        _sessions.SendStopped(new PlaybackStopEventArgs { Session = session, Item = _episode });
+        return session;
+    }
+
+    private async Task<WatchSegment[]> SegmentsAsync()
+    {
+        var segments = await _statsStore.ReadSegmentsAsync(_kid, "2026-11-19", "2026-11-19", TestContext.Current.CancellationToken);
+        return [.. segments.OrderBy(s => s.StartedAt)];
+    }
+
+    [Fact]
+    public async Task EnforcementTurnedOffAfterTheCut_TheSessionShownPlayingCountsNothing()
+    {
+        var session = await PlayThenCutAsync();
+
+        // What a parent turning enforcement off does: no sweep stops the session again, so the server's automatic
+        // progress runs until its idle check
+        _settings.EnforcementEnabled = false;
+        for (var i = 0; i < 300; i++)
+        {
+            _time.Advance(TimeSpan.FromSeconds(1));
+            _sessions.SendProgress(new PlaybackProgressEventArgs { Session = session, Item = _episode, PlaySessionId = "play-1", IsAutomated = true });
+        }
+
+        await _tracker.StopAsync(TestContext.Current.CancellationToken);
+
+        Assert.Equal(31_000, await _usageStore.GetUsedMsAsync(_kid, "2026-11-19"));
+        Assert.Equal(31, Assert.Single(await SegmentsAsync()).Seconds);
+    }
+
+    [Fact]
+    public async Task ANewStartAfterTheCut_OpensAFreshSegmentWithItsOwnItem()
+    {
+        var session = await PlayThenCutAsync();
+
+        // A bonus, and the kid starts a film on the same TV
+        _enforcement.SetKid(_kid, new KidBudget(new DateOnly(2026, 11, 19), 31_000, 0, 60), null, null);
+        var film = new Movie { Id = Guid.NewGuid(), Name = "Totoro" };
+        _time.Advance(TimeSpan.FromSeconds(30));
+        _sessions.SendStart(new PlaybackProgressEventArgs { Session = session, Item = film, PlaySessionId = "play-2" });
+        _time.Advance(TimeSpan.FromSeconds(20));
+        _sessions.SendProgress(new PlaybackProgressEventArgs { Session = session, Item = film, PlaySessionId = "play-2" });
+        _sessions.SendStopped(new PlaybackStopEventArgs { Session = session, Item = film, PlaySessionId = "play-2" });
+        await _tracker.StopAsync(TestContext.Current.CancellationToken);
+
+        Assert.Equal(51_000, await _usageStore.GetUsedMsAsync(_kid, "2026-11-19"));
+        var segments = await SegmentsAsync();
+        Assert.Equal([("Taxi", 31), ("Totoro", 20)], segments.Select(s => (s.Item.ItemName, s.Seconds)));
+        Assert.NotEqual(segments[0].PlaybackId, segments[1].PlaybackId);
+    }
+
+    [Fact]
+    public async Task AClientThatPlaysOnAfterTheCut_IsCountedAgain_OnceItReportsPastTheWindow()
+    {
+        var session = await PlayThenCutAsync();
+
+        // The client ignored the stop and keeps playing the same playback, without a new start; a bonus lifts the
+        // denial. Its reports count again from the first one past the window
+        _enforcement.SetKid(_kid, new KidBudget(new DateOnly(2026, 11, 19), 31_000, 0, 60), null, null);
+        for (var i = 0; i < 8; i++)
+        {
+            _time.Advance(TimeSpan.FromSeconds(10));
+            _sessions.SendProgress(new PlaybackProgressEventArgs { Session = session, Item = _episode, PlaySessionId = "play-1" });
+        }
+
+        await _tracker.StopAsync(TestContext.Current.CancellationToken);
+
+        Assert.Equal(31_000 + 70_000, await _usageStore.GetUsedMsAsync(_kid, "2026-11-19"));
+        Assert.Equal([31, 70], (await SegmentsAsync()).Select(s => s.Seconds));
     }
 
     private sealed class UnknownKindItem : Video
