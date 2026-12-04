@@ -1,7 +1,7 @@
 ---
 name: "Kids"
 guid: "d62ee188-270c-49d8-b7b9-5e524fec2335"
-version: "0.11.0.0"
+version: "0.12.0.0"
 targetAbi: "12.0.0.0"
 framework: "net10.0"
 overview: "Parent-controlled kids profiles"
@@ -14,7 +14,18 @@ owner: "aldoborrero"
 artifacts:
   - "Jellyfin.Plugin.Kids.dll"
 changelog: |
-  Versions now number 0.11.x. This is 0.0.11.0 renumbered, with no change to the plugin.
+  Kids statistics, autoplay without a limit, and fairer screen time after a stop.
 
-  - Jellyfin offers 0.11.0.0 as an update from 0.0.11.0 and earlier.
-  - The README is rewritten in plainer words, and its roadmap marks the kid editor's Jellyfin tabs as done.
+  Before installing: back up data/kids/kids.db (with its -wal and -shm files, or with Jellyfin stopped). This version
+  upgrades the database from schema 5 to 6 on its first start; going back to 0.11 needs that backup and loses what was
+  counted since (docs/install.md, "Update").
+
+  - Statistics: a new Dashboard page, "Kids statistics", shows each kid's minutes per day, extra time and breaks, and,
+    with "Advanced statistics" on (off by default, for the whole household), what each kid watched by day, series,
+    episode, hour and device. Data stays on this server and is kept for 30, 90, 180 or 365 days (90 by default).
+    Clients read it from GET /Kids/Users/{id}/Stats (feature "stats", API 1.4).
+  - Autoplay without a limit: a kid's autoplay cap can be "No limit" (stored as 0, feature "unlimitedAutoplay",
+    API 1.3). Kids apps that don't know it treat it as 1, so use it once the TVs run a Peke that supports it.
+  - Screen time after a stop: when the plugin ends a kid's playback, a progress report that crosses the stop no longer
+    keeps the session playing and counting for up to a minute. A client that really plays on is counted again after
+    ten seconds.
